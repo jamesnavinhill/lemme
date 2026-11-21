@@ -904,6 +904,19 @@ impl TwitterDownloader {
             url
         );
 
+        // FxTwitter first: the GraphQL query id above goes stale, and the
+        // syndication API answers `TweetTombstone` for retweets and quote
+        // posts that are readable in a browser. FxTwitter resolves those and
+        // carries the post text, so the file gets a readable name.
+        match Self::fx_media_info(&tweet_id).await {
+            Ok(info) => return Ok(info),
+            Err(err) => tracing::warn!(
+                "[twitter] fxtwitter lookup failed for tweet_id={}: {}",
+                tweet_id,
+                err
+            ),
+        }
+
         let filename_base = format!("twitter_{}", tweet_id);
 
         let media_items = match self.try_graphql(&tweet_id).await {
@@ -966,6 +979,103 @@ impl TwitterDownloader {
         ))
     }
 
+    fn fx_title(post: &crate::core::tools::x::XPost, tweet_id: &str) -> String {
+        let text = post.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() {
+            return format!("twitter_{}", tweet_id);
+        }
+
+        // A path separator would be dropped by the sanitizer, gluing "11/108"
+        // into "11108"; keep the boundaries as dashes instead.
+        let text = text.replace(&['/', '\\'][..], "-");
+        let mut excerpt: String = text.chars().take(120).collect();
+        while excerpt.ends_with([' ', '.', ',', '-', '|']) {
+            excerpt.pop();
+        }
+        format!("{} - {}", post.author.handle, excerpt)
+    }
+
+    fn fx_extension(item: &crate::core::tools::x::XMedia) -> String {
+        if let Some(ext) = item
+            .url
+            .split("format=")
+            .nth(1)
+            .and_then(|rest| rest.split('&').next())
+            .filter(|ext| !ext.is_empty() && ext.len() <= 4)
+        {
+            return ext.to_string();
+        }
+
+        let path = item.url.split('?').next().unwrap_or(&item.url);
+        match path.rsplit('.').next().filter(|ext| ext.len() <= 4) {
+            Some(ext) => ext.to_string(),
+            None if item.kind == "photo" => "jpg".to_string(),
+            None => "mp4".to_string(),
+        }
+    }
+
+    async fn fx_media_info(tweet_id: &str) -> anyhow::Result<MediaInfo> {
+        let post = crate::core::tools::x::fx::status(tweet_id).await?;
+        if post.media.is_empty() {
+            anyhow::bail!("post has no media");
+        }
+
+        let single = post.media.len() == 1;
+        let qualities: Vec<VideoQuality> = post
+            .media
+            .iter()
+            .enumerate()
+            .map(|(i, item)| VideoQuality {
+                label: if single {
+                    "original".to_string()
+                } else {
+                    format!("media_{}", i + 1)
+                },
+                width: item.width,
+                height: item.height,
+                url: item.url.clone(),
+                format: Self::fx_extension(item),
+            })
+            .collect();
+
+        let media_type = if single {
+            match post.media[0].kind.as_str() {
+                "photo" => MediaType::Photo,
+                "gif" => MediaType::Gif,
+                _ => MediaType::Video,
+            }
+        } else {
+            MediaType::Carousel
+        };
+
+        let duration_seconds = post
+            .media
+            .iter()
+            .find(|item| item.duration_ms > 0)
+            .map(|item| item.duration_ms as f64 / 1000.0);
+
+        tracing::debug!(
+            "[twitter] fxtwitter extracted {} media entries for tweet_id={}",
+            post.media.len(),
+            tweet_id
+        );
+
+        Ok(MediaInfo {
+            title: Self::fx_title(&post, tweet_id),
+            author: post.author.handle.clone(),
+            platform: "twitter".to_string(),
+            duration_seconds,
+            thumbnail_url: post
+                .media
+                .iter()
+                .map(|item| item.thumb.clone())
+                .find(|thumb| !thumb.is_empty()),
+            available_qualities: qualities,
+            media_type,
+            file_size_bytes: None,
+        })
+    }
+
     async fn request_html_media(&self, url: &str) -> anyhow::Result<Vec<serde_json::Value>> {
         let mut request = self
             .client
@@ -1009,5 +1119,61 @@ impl TwitterDownloader {
             }
             Err(e) => Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::tools::x::{XMedia, XPost, XUser};
+
+    fn post(text: &str) -> XPost {
+        XPost {
+            id: "2120306203381080517".to_string(),
+            text: text.to_string(),
+            author: XUser {
+                handle: "navin_hill".to_string(),
+                name: "James".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fx_title_uses_collapsed_text_and_keeps_separators() {
+        let title = TwitterDownloader::fx_title(&post("~ Paris\n\n11/108"), "2120306203381080517");
+        assert_eq!(title, "navin_hill - ~ Paris 11-108");
+    }
+
+    #[test]
+    fn fx_title_falls_back_to_tweet_id_for_media_only_posts() {
+        let title = TwitterDownloader::fx_title(&post(""), "2124099808948572418");
+        assert_eq!(title, "twitter_2124099808948572418");
+    }
+
+    #[test]
+    fn fx_extension_reads_format_query_and_path_suffix() {
+        let photo = XMedia {
+            kind: "photo".to_string(),
+            url: "https://pbs.twimg.com/media/GxJIrSUagAAK-ZP?format=jpg&name=orig".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(TwitterDownloader::fx_extension(&photo), "jpg");
+
+        let video = XMedia {
+            kind: "video".to_string(),
+            url: "https://video.twimg.com/amplify_video/1/vid/avc1/1280x720/a.mp4?tag=14"
+                .to_string(),
+            ..Default::default()
+        };
+        assert_eq!(TwitterDownloader::fx_extension(&video), "mp4");
+
+        let bare = XMedia {
+            kind: "photo".to_string(),
+            url: "https://pbs.twimg.com/media/GxJIrSUagAAK-ZP?name=orig".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(TwitterDownloader::fx_extension(&bare), "jpg");
     }
 }
