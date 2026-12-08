@@ -1,5 +1,48 @@
-import { invoke } from '@tauri-apps/api/core';
+import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+
+export interface CachedAvatar {
+  file_path: string;
+  data_url: string;
+}
+
+export interface ResolvedProfileAvatar {
+  data_url: string;
+  name?: string;
+}
+
+export async function resolveFacebookAvatar(url: string): Promise<ResolvedProfileAvatar | null> {
+  if (!url || typeof url !== 'string') return null;
+  try {
+    return await invoke<ResolvedProfileAvatar | null>('nami_resolve_facebook_avatar', { url });
+  } catch {
+    return null;
+  }
+}
+
+export async function cacheAvatar(url: string): Promise<string> {
+  if (!url || typeof url !== 'string') return '';
+  const trimmed = url.trim();
+  if (
+    trimmed.startsWith('asset://') ||
+    trimmed.startsWith('http://asset.localhost') ||
+    trimmed.startsWith('data:')
+  ) {
+    return trimmed;
+  }
+  try {
+    const res = await invoke<CachedAvatar>('nami_cache_avatar', { url: trimmed });
+    if (res?.data_url) {
+      return res.data_url;
+    }
+    if (res?.file_path) {
+      return convertFileSrc(res.file_path);
+    }
+  } catch (err) {
+    console.warn('[nami] Avatar caching failed, falling back to remote URL:', err);
+  }
+  return trimmed;
+}
 
 export interface Profile {
   url: string;
@@ -71,6 +114,14 @@ export async function httpFetch(options: HttpRequestOptions): Promise<HttpRespon
   return await invoke<HttpResponsePayload>('nami_http_fetch', { options });
 }
 
+export interface NamiDownloadOptions {
+  since?: string | null;
+  until?: string | null;
+  limit?: number | null;
+  resume?: boolean | null;
+  write_metadata?: boolean | null;
+}
+
 export async function ensureBinaries(): Promise<DependencyStatus> {
   return await invoke<DependencyStatus>('nami_ensure_binaries');
 }
@@ -81,7 +132,8 @@ export async function runGalleryDlDownload(
   cookiesFile: string | null,
   contentType: string,
   downloadId: string,
-  skipReplies?: boolean
+  skipReplies?: boolean,
+  options?: NamiDownloadOptions | null
 ): Promise<DownloadResult> {
   return await invoke<DownloadResult>('nami_run_gallery_dl_download', {
     url,
@@ -89,7 +141,8 @@ export async function runGalleryDlDownload(
     cookiesFile,
     contentType,
     downloadId,
-    skipReplies: skipReplies ?? null
+    skipReplies: skipReplies ?? null,
+    options: options ?? null,
   });
 }
 
@@ -222,7 +275,8 @@ export async function pullCreator(
   platform: string,
   contentType = 'all',
   earlyExitThreshold = 5,
-  downloadId?: string
+  downloadId?: string,
+  options?: NamiDownloadOptions | null
 ): Promise<PullResult> {
   return await invoke<PullResult>('nami_pull_creator', {
     profileUrl,
@@ -230,17 +284,20 @@ export async function pullCreator(
     contentType,
     earlyExitThreshold,
     downloadId: downloadId ?? null,
+    options: options ?? null,
   });
 }
 
 export async function pullAllCreators(
   platform?: string | null,
   contentType = 'all',
-  earlyExitThreshold = 5
+  earlyExitThreshold = 5,
+  options?: NamiDownloadOptions | null
 ): Promise<PullBatchSummary> {
   return await invoke<PullBatchSummary>('nami_pull_all_creators', {
     platform: platform ?? null,
     contentType,
     earlyExitThreshold,
+    options: options ?? null,
   });
 }

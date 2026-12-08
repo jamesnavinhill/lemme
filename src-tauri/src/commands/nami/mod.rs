@@ -35,6 +35,15 @@ pub struct AppSettings {
     pub browser_cookies: Option<String>,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct NamiDownloadOptions {
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub limit: Option<u32>,
+    pub resume: Option<bool>,
+    pub write_metadata: Option<bool>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct DependencyStatus {
     pub ok: bool,
@@ -77,12 +86,33 @@ fn validate_profile_platform(platform: &str) -> Result<(), String> {
     }
 }
 
+fn strip_shortcut_prefix(raw: &str) -> (&str, Option<&str>) {
+    let trimmed = raw.trim();
+    if !trimmed.contains("://") && !trimmed.contains('/') {
+        if let Some((prefix, rest)) = trimmed.split_once(':') {
+            let plat = match prefix.trim().to_ascii_lowercase().as_str() {
+                "ig" | "instagram" => Some("instagram"),
+                "tt" | "tiktok" => Some("tiktok"),
+                "fb" | "facebook" => Some("facebook"),
+                "x" | "twitter" => Some("x"),
+                _ => None,
+            };
+            if let Some(p) = plat {
+                return (rest.trim(), Some(p));
+            }
+        }
+    }
+    (trimmed, None)
+}
+
 fn normalize_profile_url(platform: &str, raw_input: &str) -> String {
-    let trimmed = raw_input.trim();
+    let (stripped, prefix_plat) = strip_shortcut_prefix(raw_input);
+    let resolved_plat = prefix_plat.unwrap_or(platform);
+    let trimmed = stripped.trim();
 
     if !trimmed.contains("://") && !trimmed.contains('/') {
         let username = trimmed.trim_start_matches('@').to_lowercase();
-        return match platform {
+        return match resolved_plat {
             "instagram" => format!("https://www.instagram.com/{}/", username),
             "tiktok" => format!("https://www.tiktok.com/@{}", username),
             "facebook" => format!("https://www.facebook.com/{}", username),
@@ -119,6 +149,21 @@ fn normalize_profile_url(platform: &str, raw_input: &str) -> String {
     if platform == "tiktok" && !path_part.is_empty() {
         let user = path.trim_start_matches('@');
         return format!("https://www.tiktok.com/@{}", user.to_lowercase());
+    }
+
+    if platform == "facebook" && path.eq_ignore_ascii_case("profile.php") {
+        if let Some((_, query_and_frag)) = without_scheme.split_once('?') {
+            let (query, _) = query_and_frag
+                .split_once('#')
+                .unwrap_or((query_and_frag, ""));
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k.eq_ignore_ascii_case("id") && !v.is_empty() {
+                        return format!("https://www.facebook.com/profile.php?id={}", v);
+                    }
+                }
+            }
+        }
     }
 
     if platform == "x" {
@@ -172,9 +217,10 @@ pub async fn nami_run_gallery_dl_download(
     content_type: String,
     download_id: String,
     skip_replies: Option<bool>,
+    options: Option<NamiDownloadOptions>,
 ) -> Result<DownloadResult, String> {
     let app_dir = libreget_nami_dir()?;
-    dispatcher::execute_download_workflow(
+    dispatcher::execute_download_workflow_with_options(
         app,
         url,
         output_dir,
@@ -184,6 +230,7 @@ pub async fn nami_run_gallery_dl_download(
         app_dir,
         skip_replies,
         None,
+        options.unwrap_or_default(),
     )
     .await
 }
@@ -216,14 +263,28 @@ pub fn nami_save_app_settings(
     Ok("Settings saved successfully".to_string())
 }
 
+fn default_nami_output_dir() -> Option<String> {
+    dirs::download_dir()
+        .map(|d| d.join("Nami").to_string_lossy().to_string())
+        .or_else(|| {
+            dirs::home_dir().map(|h| {
+                h.join("Downloads")
+                    .join("Nami")
+                    .to_string_lossy()
+                    .to_string()
+            })
+        })
+}
+
 #[command]
 pub fn nami_load_app_settings() -> Result<AppSettings, String> {
     let _storage_guard = NAMI_STORAGE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
 
+    let default_out = default_nami_output_dir();
     let settings_file = libreget_nami_dir()?.join("app_settings.json");
     if !settings_file.exists() {
         return Ok(AppSettings {
-            output_directory: None,
+            output_directory: default_out,
             cookies_file: None,
             browser_cookies: None,
         });
@@ -231,8 +292,15 @@ pub fn nami_load_app_settings() -> Result<AppSettings, String> {
 
     let content = fs::read_to_string(&settings_file)
         .map_err(|e| format!("Failed to read settings: {}", e))?;
-    let settings: AppSettings =
+    let mut settings: AppSettings =
         serde_json::from_str(&content).map_err(|e| format!("Failed to parse settings: {}", e))?;
+    if settings
+        .output_directory
+        .as_ref()
+        .map_or(true, |d| d.trim().is_empty())
+    {
+        settings.output_directory = default_out;
+    }
     Ok(settings)
 }
 
@@ -534,6 +602,7 @@ pub async fn nami_pull_creator(
     content_type: Option<String>,
     early_exit_threshold: Option<u32>,
     download_id: Option<String>,
+    options: Option<NamiDownloadOptions>,
 ) -> Result<pull::PullResult, String> {
     pull::pull_single_creator(
         app,
@@ -542,6 +611,7 @@ pub async fn nami_pull_creator(
         content_type,
         early_exit_threshold,
         download_id,
+        options,
     )
     .await
 }
@@ -552,8 +622,9 @@ pub async fn nami_pull_all_creators(
     platform: Option<String>,
     content_type: Option<String>,
     early_exit_threshold: Option<u32>,
+    options: Option<NamiDownloadOptions>,
 ) -> Result<pull::PullBatchSummary, String> {
-    pull::pull_all_creators(app, platform, content_type, early_exit_threshold).await
+    pull::pull_all_creators(app, platform, content_type, early_exit_threshold, options).await
 }
 
 #[cfg(test)]
@@ -573,6 +644,17 @@ mod tests {
         assert_eq!(
             normalize_profile_url("x", "OpenSelena"),
             "https://x.com/openselena"
+        );
+        assert_eq!(
+            normalize_profile_url(
+                "facebook",
+                "https://www.facebook.com/profile.php?id=1000123456789&mibextid=kFxxjd"
+            ),
+            "https://www.facebook.com/profile.php?id=1000123456789"
+        );
+        assert_eq!(
+            normalize_profile_url("facebook", "zuck"),
+            "https://www.facebook.com/zuck"
         );
     }
 }

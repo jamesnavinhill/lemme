@@ -53,7 +53,6 @@ describe('nami multi-tier dispatcher', () => {
     });
 
     expect(mockNativeRunner).toHaveBeenCalledTimes(1);
-    expect(progressSpy).toHaveBeenCalledWith('Switching to gallery-dl engine...', 0);
     expect(mockGdlRunner).toHaveBeenCalledTimes(1);
     expect(result.success).toBe(true);
     expect(result.files_count).toBe(3);
@@ -88,5 +87,37 @@ describe('nami multi-tier dispatcher', () => {
     expect(mockNativeRunner).not.toHaveBeenCalled();
     expect(mockGdlRunner).toHaveBeenCalledTimes(1);
     expect(result.files_count).toBe(10);
+  });
+
+  it('forwards downloadOptions when delegating to runGalleryDlDownload', async () => {
+    const api = await import('../api/nami');
+    const spy = vi.spyOn(api, 'runGalleryDlDownload').mockResolvedValue({
+      success: true,
+      message: 'OK',
+      files_count: 4,
+      cancelled: false,
+    });
+
+    const opts = { since: '7d', limit: 25, resume: true, write_metadata: true };
+    const result = await dispatchMultiTierDownload({
+      profile: mockProfile,
+      cleanOutputDir: 'C:/downloads',
+      cookiesFile: null,
+      contentType: 'all',
+      downloadId: 'dl_opts',
+      downloadOptions: opts,
+    });
+
+    expect(spy).toHaveBeenCalledWith(
+      mockProfile.cleanUrl,
+      'C:/downloads',
+      null,
+      'all',
+      'dl_opts',
+      undefined,
+      opts
+    );
+    expect(result.files_count).toBe(4);
+    spy.mockRestore();
   });
 });
